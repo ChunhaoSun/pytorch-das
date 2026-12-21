@@ -108,9 +108,19 @@
     stride_full_kv_idx_m = {{stride("FULL_KV_IDX", 2)}}
     {%- endif %}
 
+    {%- set defer_sum = (
+        FLEX_DEFER_SUM | default(true)
+        and FLEX_ALIGNED_FWD | default(false)
+        and BLOCK_M * BLOCK_N <= 4096
+        and QK_HEAD_DIM <= 128
+    ) %}
     # initialize pointer to m and l
     m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
+    {%- if defer_sum %}
+    l_i = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    {%- else %}
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    {%- endif %}
     acc = tl.zeros([BLOCK_M, V_HEAD_DIM_ROUNDED], dtype=tl.float32)
 
     offs_m = q_start * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -193,6 +203,9 @@
     # [Note] Handle fully masked out rows:
     # Li will be the sum(e^(-inf)) == 0.0 for masked out rows, mi will be -inf.
     # We set Li to 1.0 which will result in lse/out = 0.0 | after the log(li) + mi(0.0) step
+    {%- if defer_sum %}
+    l_i = tl.sum(l_i, 1)
+    {%- endif %}
     l_i = tl.where(l_i == 0.0, 1, l_i)
 
     acc = acc / l_i[:, None]

@@ -3736,6 +3736,81 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.run_test(_rel_bias, dtype, device, B, H, S, head_dim, B, H, S, head_dim)
 
     @supported_platform
+    @skip_on_cpu
+    @skipUnless(TEST_WITH_ROCM and PLATFORM_SUPPORTS_BF16, "requires HIP BF16")
+    @common_utils.parametrize(
+        "case", ["qsa", "qsa_gqa", "mqa", "tail", "explicit", "fp16"]
+    )
+    def test_hip_attention_dispatch(self, device, case):
+        from torch._inductor.kernel.flex.flex_attention import _qsa_mmac_layouts
+
+        use_gluon = case in ("qsa", "qsa_gqa")
+        if use_gluon and _qsa_mmac_layouts(torch.device(device)) is None:
+            self.skipTest("requires Gluon MMAC support")
+
+        kv_heads, dim = (2, 256) if case == "qsa_gqa" else (1, 128)
+        size = 257 if case == "tail" else 256
+        dtype = torch.float16 if case == "fp16" else torch.bfloat16
+        idx = torch.arange(size, device=device)
+        positions = idx.to(torch.int32)[None, :]
+        docs = positions // 160
+        length = torch.tensor(size, device=device)
+        row_bytes = torch.tensor(size // 32 + 1, device=device)
+        # Select alternating groups of four keys, always including the diagonal.
+        bits = torch.full(
+            (size * (size // 32 + 1),), 0x55, device=device, dtype=torch.int32
+        )
+        bits.view(size, -1)[idx, idx // 32] |= (1 << ((idx // 4) % 8)).int()
+
+        def qsa(b, h, q, kv):
+            q_pos = positions[b, q].long()
+            k_pos = positions[b, kv].long()
+            same_doc = docs[b, q] == docs[b, kv]
+            tail = k_pos >= ((q_pos + 1) // 4) * 4
+            group = k_pos // 4
+            byte = bits[(b * length + q) * row_bytes + (group >> 3)].long()
+            selected = ((byte >> (group & 7)) & 1) == 1
+            return same_doc & (k_pos <= q_pos) & (tail | selected)
+
+        def causal(b, h, q, kv):
+            return q >= kv
+
+        mask = causal if case in ("mqa", "tail") else qsa
+        block_mask = create_block_mask(mask, 1, 1, size, size, device=device)
+        options = {"BLOCK_M": 64, "BLOCK_N": 64} if case == "explicit" else None
+        inputs = [
+            torch.randn(
+                1, heads, size, dim, device=device, dtype=dtype, requires_grad=True
+            )
+            for heads in (4, kv_heads, kv_heads)
+        ]
+        grad = torch.randn_like(inputs[0])
+        compiled = torch.compile(flex_attention, fullgraph=True, dynamic=True)
+
+        def run():
+            out = compiled(
+                *inputs, block_mask=block_mask, enable_gqa=True, kernel_options=options
+            )
+            return out, *torch.autograd.grad(out, inputs, grad)
+
+        actual, code = run_and_get_code(run)
+        source = "\n".join(code)
+        for op in ("gluon_forward", "gluon_backward"):
+            self.assertEqual(f"_inductor_qsa.{op}" in source, use_gluon)
+
+        q, k, v = [x.detach().float().requires_grad_() for x in inputs]
+        ref_inputs = (q, k, v)
+        k = k.repeat_interleave(q.size(1) // kv_heads, dim=1)
+        v = v.repeat_interleave(q.size(1) // kv_heads, dim=1)
+        valid = mask(0, 0, idx[:, None], idx[None, :])
+        scores = (q @ k.transpose(-2, -1)) / q.size(-1) ** 0.5
+        ref = scores.masked_fill(~valid, -torch.inf).softmax(-1) @ v
+        expected = (ref, *torch.autograd.grad(ref, ref_inputs, grad.float()))
+        for result, target in zip(actual, expected):
+            error = (result.float() - target).norm() / target.norm()
+            self.assertLess(error.item(), 0.02)
+
+    @supported_platform
     @expected_not_implemented_on_mps
     def test_GQA_causal_mask(self, device):
         def mask_mod(b, h, q, kv):

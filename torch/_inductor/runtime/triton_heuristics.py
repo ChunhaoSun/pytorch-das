@@ -4045,9 +4045,7 @@ def pointwise(
                 triton_config_with_settings(size_hints, 16, 256),
                 triton_config_with_settings(size_hints, bs, 1),
                 triton_config_with_settings(size_hints, 1, bs),
-
-                triton_config_with_settings(size_hints, 16, 64), # new
-                
+                triton_config_with_settings(size_hints, 16, 64),  # new
                 *hinted_configs,
             ]
             # Additional configs appended for ROCm builds
@@ -4364,7 +4362,9 @@ def _reduction_configs(
         if xnumel >= 4:
             max_r = min(rnumel, MAX_R0_BLOCK)
             for xb in (2, 4):
-                configs.append(make_config(xb, max_r, register_intensive=register_intensive))
+                configs.append(
+                    make_config(xb, max_r, register_intensive=register_intensive)
+                )
         return configs
     elif reduction_hint == ReductionHint.OUTER:
         return configs + [outer_config]
@@ -4752,11 +4752,12 @@ def _persistent_reduction_configs(
     warp_size = triton_meta["device"].warp_size_or_default
     if rnumel <= 32 and xnumel >= 1 << 20:
         xblocks = (128, 256, 512, 1024)
-        max_elements = 16384 #限制 XBLOCK * rnumel 不要太大，避免单 program 里元素太多导致寄存器/编译/occupancy 出问题
+        # Limit elements per program to reduce register pressure.
+        max_elements = 16384
     else:
         xblocks = (1, 8, 32, 128)
         max_elements = 4096
-    
+
     configs = [
         triton_config_reduction(size_hints, xblock, rnumel, register_intensive=True)
         for xblock in xblocks
@@ -5084,9 +5085,16 @@ def template(
         if v := triton_meta.get(k, None):
             config_args[k] = v
 
+    backend_kwargs = {}
+    options = (inductor_meta or {}).get("config_args") or {}
+    if options.get("FLEX_HIP_BF16") and all(
+        k in triton_meta for k in ("waves_per_eu", "kpack")
+    ):
+        backend_kwargs = {k: triton_meta[k] for k in ("waves_per_eu", "kpack")}
+
     return cached_autotune(
         None,
-        [triton.Config({}, **config_args)],
+        [triton.Config(backend_kwargs, **config_args)],
         triton_meta=triton_meta,
         inductor_meta=inductor_meta,
         heuristic_type=HeuristicType.TEMPLATE,

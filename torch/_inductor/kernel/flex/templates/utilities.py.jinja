@@ -33,7 +33,27 @@ def load_checked_block(block_ptr, IS_DIVISIBLE: tl.constexpr, SAFE_HEAD_DIM: tl.
       return tl.load(block_ptr, boundary_check=(0, 1), padding_option="zero")
 
 @triton.jit
+{% if FLEX_HIP_BF16 | default(false) %}
+def load_checked_2d(ptr, offs_m, offs_n, stride_m, stride_n,
+                    IS_DIVISIBLE_M: tl.constexpr, IS_DIVISIBLE_N: tl.constexpr,
+                    M_LEN: tl.constexpr, N_LEN: tl.constexpr):
+    if stride_m is not None and stride_n is not None:
+        ptr = ptr + offs_m[:, None] * stride_m + offs_n[None, :] * stride_n
+    {%- if FLEX_ALIGNED_FWD | default(false) %}
+    if IS_DIVISIBLE_M and IS_DIVISIBLE_N:
+        return tl.load(ptr)
+    {%- endif %}
+    if (tl.min(offs_m) >= 0) & (tl.max(offs_m) < M_LEN) & (tl.min(offs_n) >= 0) & (tl.max(offs_n) < N_LEN):
+        result = tl.load(ptr)
+    else:
+        result = _checked_load(ptr, offs_m, offs_n, None, None, IS_DIVISIBLE_M, IS_DIVISIBLE_N, M_LEN, N_LEN)
+    return result
+
+@triton.jit
+def _checked_load(
+{% else %}
 def load_checked_2d(
+{% endif %}
     ptr,
     offs_m,
     offs_n,

@@ -121,7 +121,12 @@ def forward_block_mn(
     # NB: l_i update is pulled up here since it's a bit faster
     # NB: For headdim=256, it's faster to move it back down to after m_i =
     # m_ij
+    {%- if defer_sum | default(false) %}
+    # Accumulate column sums locally and reduce once after both sparse lists.
+    l_i = l_i * alpha[:, None] + p
+    {%- else %}
     l_i = l_i * alpha + tl.sum(p, 1)
+    {%- endif %}
     # # -- scale and update acc --
     acc = acc * alpha[:, None]
     {%- if USE_TMA %}
