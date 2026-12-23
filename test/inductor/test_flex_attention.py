@@ -3742,7 +3742,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         "case", ["qsa", "qsa_gqa", "mqa", "tail", "explicit", "fp16"]
     )
     def test_hip_attention_dispatch(self, device, case):
-        from torch._inductor.kernel.flex.flex_attention import _qsa_mmac_layouts
+        from torch._inductor.kernel.flex.flex_gluon import _qsa_mmac_layouts
 
         use_gluon = case in ("qsa", "qsa_gqa")
         if use_gluon and _qsa_mmac_layouts(torch.device(device)) is None:
