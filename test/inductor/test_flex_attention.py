@@ -3795,7 +3795,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
         actual, code = run_and_get_code(run)
         source = "\n".join(code)
-        for op in ("gluon_forward", "gluon_backward"):
+        for op in ("flex_attention_gluon_forward", "flex_attention_gluon_backward"):
             self.assertEqual(f"_inductor_qsa.{op}" in source, use_gluon)
 
         q, k, v = [x.detach().float().requires_grad_() for x in inputs]

@@ -199,7 +199,7 @@ def flex_attention(
     )
     if qsa_inputs is not None:
         out, lse = _call_qsa_gluon(
-            "gluon_forward",
+            "flex_attention_gluon_forward",
             query,
             key,
             value,
@@ -795,7 +795,7 @@ def flex_attention_backward(*args, **kwargs):
     )
     if qsa_inputs is not None:
         dq, dk, dv = _call_qsa_gluon(
-            "gluon_backward",
+            "flex_attention_gluon_backward",
             query,
             key,
             value,

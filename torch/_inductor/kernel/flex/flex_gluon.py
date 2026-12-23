@@ -246,7 +246,7 @@ def _qsa_mmac_layouts(device: torch.device) -> tuple[int, int] | None:
     return int(MmacLayout[modes[0]]), int(MmacLayout[modes[1]])
 
 
-class _GluonCall(ir.FallbackKernel):
+class _QSAGluonCall(ir.FallbackKernel):
     def codegen(self, wrapper):
         # Cached wrappers may skip lowering and need to register the op.
         wrapper.imports.writeline(
@@ -260,7 +260,7 @@ def _call_qsa_gluon(phase, *args):
     _ensure_qsa_gluon()
     operator = getattr(torch.ops._inductor_qsa, phase).default
     # Both QSA ops return tuples of MultiOutput nodes.
-    outputs = cast(tuple[ir.MultiOutput, ...], _GluonCall.create(operator, *args))
+    outputs = cast(tuple[ir.MultiOutput, ...], _QSAGluonCall.create(operator, *args))
     return tuple(node.wrap_for_lowering() for node in outputs)
 
 
@@ -566,7 +566,7 @@ def _register_qsa_gluon():
         assert 2 <= heads_per_kv <= 16 and q.size(1) % (2 * k.size(1)) == 0
         return layouts, heads_per_kv
 
-    def launch_forward(
+    def launch_qsa_forward(
         q,
         k,
         v,
@@ -583,7 +583,7 @@ def _register_qsa_gluon():
         layouts, heads_per_kv = _launch_config(q, k)
         q_len, dim = q.shape[-2:]
         m, n, warps, sparse_block = 64, 32, 4, 128
-        out, lse = _allocate_forward(q)
+        out, lse = _allocate_qsa_forward(q)
         group = 4 if heads_per_kv % 4 == 0 else 2
         _qsa_forward[(q.size(1) // group, q_len // (m // group))](
             q,
@@ -614,7 +614,7 @@ def _register_qsa_gluon():
         )
         return out, lse
 
-    def _allocate_forward(q, *args):
+    def _allocate_qsa_forward(q, *args):
         return torch.empty_like(q), torch.empty(
             q.shape[:-1], device=q.device, dtype=torch.float32
         )
@@ -959,7 +959,7 @@ def _register_qsa_gluon():
             gl.convert_layout(acc.to(gl.bfloat16), out), z, r[:, None] * D + c[None, :]
         )
 
-    def launch_backward(
+    def launch_qsa_backward(
         q,
         k,
         v,
@@ -984,7 +984,7 @@ def _register_qsa_gluon():
         _, heads, length, dim = q.shape
         grad_out = grad_out.contiguous()
         delta = torch.empty_like(lse)
-        dq, dk, dv = _allocate_backward(q, k, v)
+        dq, dk, dv = _allocate_qsa_backward(q, k, v)
         partial_k = torch.empty_like(q)
         partial_v = torch.empty_like(q)
         _compute_delta[(heads * length // 16,)](
@@ -1093,28 +1093,31 @@ def _register_qsa_gluon():
         )
         return dq, dk, dv
 
-    def _allocate_backward(q, k, v, *args):
+    def _allocate_qsa_backward(q, k, v, *args):
         return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
 
     # The FlexAttention higher-order op handles autograd.
     lib = torch.library.Library("_inductor_qsa", "DEF")
     lib.define(
-        "gluon_forward(Tensor q, Tensor k, Tensor v, Tensor positions, Tensor docs, "
-        "Tensor bits, Tensor row_bytes, Tensor kv_counts, Tensor kv_indices, "
-        "Tensor full_kv_counts, Tensor full_kv_indices, float scale) -> (Tensor, Tensor)"
+        "flex_attention_gluon_forward(Tensor q, Tensor k, Tensor v, "
+        "Tensor positions, Tensor docs, Tensor bits, Tensor row_bytes, "
+        "Tensor kv_counts, Tensor kv_indices, Tensor full_kv_counts, "
+        "Tensor full_kv_indices, float scale) -> (Tensor, Tensor)"
     )
     lib.define(
-        "gluon_backward(Tensor q, Tensor k, Tensor v, Tensor out, Tensor lse, Tensor grad_out, "
-        "Tensor positions, Tensor docs, Tensor bits, Tensor row_bytes, Tensor kv_counts, "
-        "Tensor kv_indices, Tensor full_kv_counts, Tensor full_kv_indices, Tensor q_counts, "
-        "Tensor q_indices, Tensor full_q_counts, Tensor full_q_indices, float scale) -> (Tensor, Tensor, Tensor)"
+        "flex_attention_gluon_backward(Tensor q, Tensor k, Tensor v, "
+        "Tensor out, Tensor lse, Tensor grad_out, Tensor positions, Tensor docs, "
+        "Tensor bits, Tensor row_bytes, Tensor kv_counts, Tensor kv_indices, "
+        "Tensor full_kv_counts, Tensor full_kv_indices, Tensor q_counts, "
+        "Tensor q_indices, Tensor full_q_counts, Tensor full_q_indices, "
+        "float scale) -> (Tensor, Tensor, Tensor)"
     )
-    lib.impl("gluon_forward", launch_forward, "CUDA")
-    lib.impl("gluon_backward", launch_backward, "CUDA")
+    lib.impl("flex_attention_gluon_forward", launch_qsa_forward, "CUDA")
+    lib.impl("flex_attention_gluon_backward", launch_qsa_backward, "CUDA")
     torch.library.register_fake(
-        "_inductor_qsa::gluon_forward", _allocate_forward, lib=lib
+        "_inductor_qsa::flex_attention_gluon_forward", _allocate_qsa_forward, lib=lib
     )
     torch.library.register_fake(
-        "_inductor_qsa::gluon_backward", _allocate_backward, lib=lib
+        "_inductor_qsa::flex_attention_gluon_backward", _allocate_qsa_backward, lib=lib
     )
     return lib
